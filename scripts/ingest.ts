@@ -287,8 +287,15 @@ async function main() {
   );
   console.log(
     `Groq : appels=${ai.calls} · ok=${ai.ok} · 429=${ai.rate429} · ` +
-      `http_err=${ai.httpErr} · parse_err=${ai.parseErr}.`,
+      `http_err=${ai.httpErr} · parse_err=${ai.parseErr}` +
+      `${ai.quotaSkipped ? ` · non envoyés (quota)=${ai.quotaSkipped}` : ""}.`,
   );
+  if (ai.dailyQuotaHit) {
+    console.log(
+      `⚠ Quota JOURNALIER Groq atteint (${ai.dailyQuotaHit}) : les articles non enrichis restent ` +
+        `\`pending\` sans consommer de tentative et seront repris au prochain run.`,
+    );
+  }
 
   // 3) Snapshot du VOLUME DU JOUR par SECTEUR → daily_volume (v2).
   //    Idempotent : recompte le volume collecté aujourd'hui à chaque passage

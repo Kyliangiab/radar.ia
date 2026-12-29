@@ -38,7 +38,11 @@ description : n'invente pas de faits précis, reste général si l'info manque.
    Départage : si l'IA ou les données sont le cœur du sujet → "data", même si
    l'acteur est une entreprise tech. Si le cœur est une opération financière ou
    stratégique (levée, rachat, procès, chiffres) → "biz", même dans l'IA.
-   La rubrique de la source est un indice, pas une obligation.
+   Pièges : cyberattaque, fuite ou vol de données = sécurité → "tech" (pas
+   "data") ; puces, matériel, appareils → "tech" sauf si le sujet est ce que
+   l'IA en fait. Une simple mention de l'IA ne suffit pas : il faut qu'elle
+   soit le sujet.
+   La rubrique de la source est un indice faible, pas une obligation.
 2) Produis une SYNTHÈSE (2-3 phrases, pas une citation ni une reprise du titre).
 3) Donne exactement 3 points clés courts, DISTINCTS du résumé.
 4) Donne une punchline "à ressortir en réunion", DIFFÉRENTE du résumé, sans guillemets.

@@ -58,6 +58,17 @@
   ingérer ~80-400 articles/jour est impossible ; critère J0 « ≥ 95 % ok »
   inatteignable en l'état. Décision Kylian requise (Dev Tier payant /
   enrichissement par lots / autre modèle).
+- Nouvelle clé Groq (autre org) : quota neuf mais MÊME plafond 100 req/jour.
+- **Prompt de classification VALIDÉ** sur 20 articles réels (lecture seule) :
+  13 tech→data (0/80 avant), purs tech restés tech. Ajout de « pièges »
+  (cyberattaque/fuite de données → tech ; matériel → tech ; une mention de
+  l'IA ne suffit pas) : 2/3 cas limites corrigés. ~25 requêtes consommées.
+  Les articles déjà en base gardent leur ancien secteur.
+- **Coupe-circuit quota journalier** (`lib/ai.ts`) : un 429 « per day »
+  (RPD/TPD) bloque le modèle jusqu'au `retry-after` → 0 retry inutile (avant :
+  4 × 30 s par article), appels suivants refusés sans réseau, `pending` sans
+  tentative consommée ; récap de run explicite. 4 tests (message Groq réel).
+  39 tests ✓.
 - Docs manquantes : `docs/DB.md`, `docs/CONTEXT.md`, `docs/fonction.md` cités
   par CLAUDE.md n'existent pas (jamais versionnés).
 - **Prochaine étape (initiale)** : `supabase db reset` local (binaire dans
