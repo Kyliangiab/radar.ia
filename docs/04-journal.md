@@ -46,7 +46,20 @@
   cœur → data ; opération financière → biz) + rubrique de la source en indice.
   **NON VALIDÉ** : quota Groq saturé (429 en rafale), test sur échantillon
   abandonné. Les 81 articles existants gardent leur ancien secteur.
-- 35 tests ✓ · tsc ✓.
+- 35 tests ✓ · tsc ✓. Commit `d0eb2ac`.
+- **Mineurs de l'audit** : `persistArticle` vérifie désormais les erreurs du
+  lien source et de la story (`createSoloStory`) ; `repairOrphans` en début
+  d'ingest crée les stories manquantes et COMPTE les articles sans source
+  (testé sur un orphelin factice en local, nettoyé). Flux perso dédoublonnés
+  sur l'URL canonique (`…/feed` ≡ `…/feed/`). CLAUDE.md règles 5 et 9 alignées v2.
+- ⚠️ **BLOQUANT découvert — quota Groq = 100 requêtes/JOUR** (free tier, en-tête
+  `x-ratelimit-limit-requests: 100`, reset 24 h) sur `gpt-oss-20b`. Les « 429 »
+  n'étaient pas du débit mais le plafond journalier. 1 requête = 1 article →
+  ingérer ~80-400 articles/jour est impossible ; critère J0 « ≥ 95 % ok »
+  inatteignable en l'état. Décision Kylian requise (Dev Tier payant /
+  enrichissement par lots / autre modèle).
+- Docs manquantes : `docs/DB.md`, `docs/CONTEXT.md`, `docs/fonction.md` cités
+  par CLAUDE.md n'existent pas (jamais versionnés).
 - **Prochaine étape (initiale)** : `supabase db reset` local (binaire dans
   `~/.local/share/supabase/`) → ingest → test navigateur (1er login, favoris,
   pause, ajout flux perso qui recoupe une curatée) ; puis mineurs de l'audit

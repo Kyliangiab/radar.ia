@@ -83,12 +83,18 @@ export async function POST(request: Request) {
 
   // Registre unifié : réutilise la source si déjà présente pour ce workspace,
   // sinon l'insère (kind rss, secteur par défaut 'tech').
-  const { data: existingSrc } = await supabase
+  // Comparaison sur la forme CANONIQUE (`…/feed` ≡ `…/feed/` ≡ `…?utm_x`) :
+  // sinon un même flux collé deux fois créait deux sources. On garde l'URL
+  // brute en base (c'est elle qu'on fetch : certains serveurs exigent le slash).
+  const { data: ownSources, error: ownErr } = await supabase
     .from("sources")
-    .select("id")
-    .eq("owner_workspace_id", workspaceId)
-    .eq("url", url)
-    .maybeSingle();
+    .select("id, url")
+    .eq("owner_workspace_id", workspaceId);
+  if (ownErr) return NextResponse.json({ error: "save_failed", detail: ownErr.message }, { status: 200 });
+  const canonFeed = canonicalUrl(url);
+  const existingSrc = (ownSources ?? []).find(
+    (s: { id: string; url: string | null }) => s.url && canonicalUrl(s.url) === canonFeed,
+  );
   let sourceId = existingSrc?.id as string | undefined;
   if (!sourceId) {
     const { data: src, error: sErr } = await supabase

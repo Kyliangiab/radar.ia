@@ -16,7 +16,7 @@ import { enrichOutcome } from "../lib/enrich";
 import { embedDocument } from "../lib/embeddings";
 import { getSupabase } from "../lib/supabase";
 import { getAiStats, resetAiStats } from "../lib/ai";
-import { persistArticle, findExistingByCanonical } from "../lib/ingestWrite";
+import { persistArticle, findExistingByCanonical, repairOrphans } from "../lib/ingestWrite";
 import type { Article, CategoryId } from "../lib/types";
 
 // Appels Groq en parallèle (réseau). Réglable en env (défaut 5) ; le tuning
@@ -99,6 +99,17 @@ async function main() {
   }
 
   resetAiStats(); // compteurs Groq de ce run (429 / http_err / parse_err)
+
+  // Réparation des écritures interrompues des runs précédents (story manquante)
+  // + comptage des articles sans source (invisibles du feed).
+  const orphans = await repairOrphans(supabase);
+  if (orphans.storiesCreated || orphans.storyFailed || orphans.unlinked) {
+    console.log(
+      `Réparation : stories créées=${orphans.storiesCreated}` +
+        `${orphans.storyFailed ? ` · ÉCHECS=${orphans.storyFailed}` : ""}` +
+        `${orphans.unlinked ? ` · ⚠ ${orphans.unlinked} article(s) SANS source (invisibles du feed)` : ""}`,
+    );
+  }
 
   console.log("→ Collecte des sources actives…");
   const { articles, health } = await collectAll();

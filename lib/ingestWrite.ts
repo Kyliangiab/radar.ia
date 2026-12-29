@@ -44,6 +44,71 @@ export async function findExistingByCanonical<T>(
   return out;
 }
 
+/** Crée la story 1-membre d'un article et l'y rattache. Renvoie son id, ou
+ *  null (erreur loguée) si l'une des deux écritures échoue. */
+async function createSoloStory(
+  sb: SupabaseClient,
+  articleId: string,
+  title: string,
+  sectorId: string,
+  publishedAt: string,
+): Promise<string | null> {
+  const { data: story, error } = await sb
+    .from("stories")
+    .insert({
+      sector_id: sectorId,
+      title,
+      source_count: 1,
+      article_count: 1,
+      first_seen_at: publishedAt,
+      last_seen_at: publishedAt,
+    })
+    .select("id")
+    .single();
+  if (error || !story) {
+    console.error(`✗ création story pour ${articleId} : ${error?.message ?? "aucune ligne"}`);
+    return null;
+  }
+  const { error: upErr } = await sb.from("articles").update({ story_id: story.id }).eq("id", articleId);
+  if (upErr) {
+    console.error(`✗ rattachement story ${story.id} → ${articleId} : ${upErr.message}`);
+    return null;
+  }
+  return story.id as string;
+}
+
+/**
+ * Réparation en début d'ingest (idempotente) :
+ *  · articles SANS story (écriture interrompue) → story 1-membre créée ;
+ *  · articles SANS lien source → seulement COMPTÉS : invisibles du feed et
+ *    impossibles à recâbler (source d'origine inconnue) — à investiguer.
+ * Renvoie les compteurs pour le récap de run (jamais silencieux, T7).
+ */
+export async function repairOrphans(
+  sb: SupabaseClient,
+): Promise<{ storiesCreated: number; storyFailed: number; unlinked: number }> {
+  const { data: noStory, error } = await sb
+    .from("articles")
+    .select("id, title, sector_id, published_at")
+    .is("story_id", null)
+    .limit(200);
+  if (error) throw new Error(`repairOrphans (stories) : ${error.message}`);
+  let storiesCreated = 0;
+  let storyFailed = 0;
+  for (const r of noStory ?? []) {
+    const id = await createSoloStory(sb, r.id, r.title, r.sector_id ?? "tech", r.published_at);
+    if (id) storiesCreated++;
+    else storyFailed++;
+  }
+  // Anti-jointure PostgREST : articles dont l'embed article_sources est vide.
+  const { count, error: cErr } = await sb
+    .from("articles")
+    .select("id, article_sources!left(article_id)", { count: "exact", head: true })
+    .is("article_sources", null);
+  if (cErr) throw new Error(`repairOrphans (liens) : ${cErr.message}`);
+  return { storiesCreated, storyFailed, unlinked: count ?? 0 };
+}
+
 /**
  * Écriture d'un article dans le schéma v2 (E). SEULE voie d'insertion du corpus,
  * partagée par le cron (`scripts/ingest.ts`) et l'ajout de flux perso
@@ -104,32 +169,32 @@ export async function persistArticle(
     .upsert(row, { onConflict: "url_canonical" })
     .select("id, story_id")
     .single();
-  if (error || !art) return { articleId: null, ok: false };
+  if (error || !art) {
+    console.error(`✗ upsert article « ${a.title.slice(0, 60)} » : ${error?.message ?? "aucune ligne"}`);
+    return { articleId: null, ok: false };
+  }
   const articleId = art.id as string;
 
-  // Lien source (n:n) — remplace articles.source.
-  await sb
+  // Lien source (n:n) — remplace articles.source. Sans lui, l'article est
+  // INVISIBLE (le feed joint en INNER) : un échec est une erreur, pas un détail.
+  // L'article reste en base (orphelin) : `repairOrphans` le COMPTE et le
+  // signale à chaque run (sa source d'origine n'est plus connue).
+  const { error: linkErr } = await sb
     .from("article_sources")
     .upsert(
       { article_id: articleId, source_id: sourceId },
       { onConflict: "article_id,source_id" },
     );
+  if (linkErr) {
+    console.error(`✗ lien article_sources ${articleId} : ${linkErr.message}`);
+    return { articleId: null, ok: false };
+  }
 
-  // Story 1-membre si l'article n'en a pas encore (clustering OFF).
+  // Story 1-membre si l'article n'en a pas encore (clustering OFF). Sans story,
+  // favoris/lu retombent sur l'id article → FK story_id violée en silence.
   if (!art.story_id) {
-    const { data: story } = await sb
-      .from("stories")
-      .insert({
-        sector_id: e.category,
-        title: a.title,
-        source_count: 1,
-        article_count: 1,
-        first_seen_at: a.publishedAt,
-        last_seen_at: a.publishedAt,
-      })
-      .select("id")
-      .single();
-    if (story) await sb.from("articles").update({ story_id: story.id }).eq("id", articleId);
+    const storyId = await createSoloStory(sb, articleId, a.title, e.category, a.publishedAt);
+    if (!storyId) return { articleId: null, ok: false };
   }
 
   // Embedding (best-effort) — uniquement pour les articles servis (`ok`).
