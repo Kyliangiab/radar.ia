@@ -6,7 +6,7 @@ import type { CategoryId } from "@/lib/types";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-type Row = { day: string; topic: string; count: number };
+type Row = { day: string; sector_id: string; count: number };
 
 // GET : variations de volume par domaine à partir de l'historique quotidien
 // (daily_topic_volume). Compare les 7 derniers jours aux 7 précédents.
@@ -28,15 +28,15 @@ export async function GET() {
     .select("id", { count: "exact", head: true });
   const { data: recent } = await supabase
     .from("articles")
-    .select("title,category,heat,published_at")
-    .order("heat", { ascending: false })
+    .select("title,sector_id,published_at")
+    .eq("enrich_status", "ok")
     .order("published_at", { ascending: false })
     .limit(80);
-  const rec = (recent ?? []) as { title: string; category: string }[];
+  const rec = (recent ?? []) as { title: string; sector_id: string }[];
   const headline = rec[0]?.title ?? null;
   const byCat = new Map<string, { count: number; top: string }>();
   for (const a of rec) {
-    const c = a.category || "autre";
+    const c = a.sector_id || "autre";
     const e = byCat.get(c);
     if (e) {
       e.count++;
@@ -59,7 +59,7 @@ export async function GET() {
   // ── Métadonnées d'honnêteté (T10) ──
   //  · ingestDays  : nb de jours d'ingestion RÉELS (snapshots distincts) → Nº d'édition.
   //  · lastFetchedAt : dernière collecte réelle (max fetched_at) → "il y a Xh".
-  const { data: allDays } = await supabase.from("daily_topic_volume").select("day");
+  const { data: allDays } = await supabase.from("daily_volume").select("day");
   const ingestDays = new Set((allDays ?? []).map((r: { day: string }) => r.day)).size;
   const { data: lastRow } = await supabase
     .from("articles")
@@ -77,8 +77,8 @@ export async function GET() {
   const sinceStr = since.toISOString().slice(0, 10);
 
   const { data } = await supabase
-    .from("daily_topic_volume")
-    .select("day,topic,count")
+    .from("daily_volume")
+    .select("day,sector_id,count")
     .gte("day", sinceStr)
     .order("day", { ascending: true });
 
@@ -95,10 +95,10 @@ export async function GET() {
   const topicMap = new Map<string, { last7: number; prev7: number }>();
   const seriesMap = new Map<string, number>();
   for (const r of rows) {
-    const t = topicMap.get(r.topic) ?? { last7: 0, prev7: 0 };
+    const t = topicMap.get(r.sector_id) ?? { last7: 0, prev7: 0 };
     if (isRecent(r.day)) t.last7 += r.count;
     else t.prev7 += r.count;
-    topicMap.set(r.topic, t);
+    topicMap.set(r.sector_id, t);
     if (isRecent(r.day)) seriesMap.set(r.day, (seriesMap.get(r.day) ?? 0) + r.count);
   }
 

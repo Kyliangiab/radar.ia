@@ -38,8 +38,38 @@ export interface AiStats {
   rate429: number; // réponses 429 (rate limit tokens/minute), retries inclus
   httpErr: number; // erreurs HTTP non-429
   parseErr: number; // JSON.parse KO (souvent finish_reason="length")
+  quotaSkipped: number; // appels NON envoyés : quota journalier atteint (coupe-circuit)
+  dailyQuotaHit: string | null; // modèle dont le quota JOURNALIER est épuisé (sinon null)
 }
-const aiStats: AiStats = { calls: 0, ok: 0, rate429: 0, httpErr: 0, parseErr: 0 };
+const aiStats: AiStats = {
+  calls: 0, ok: 0, rate429: 0, httpErr: 0, parseErr: 0, quotaSkipped: 0, dailyQuotaHit: null,
+};
+
+// ── Coupe-circuit « quota journalier » ──
+// Groq distingue le débit (TPM/RPM : attendre quelques secondes suffit) du
+// plafond JOURNALIER (RPD/TPD : free tier = 100 requêtes/jour sur gpt-oss-20b,
+// constaté 2026-12-29). Sur ce dernier, `retry-after` vaut ~15 min : nos 4
+// retries plafonnés à 30 s ne pouvaient RIEN réussir et coûtaient ~2 min par
+// article. On bloque donc le modèle jusqu'à l'échéance annoncée et on échoue
+// immédiatement (cause "rate429" → l'article reste `pending` SANS consommer de
+// tentative, ADR-0005). État par process : en serverless, par instance.
+const blockedUntil = new Map<string, number>();
+
+/** Vrai si la réponse 429 concerne un plafond JOURNALIER (requêtes ou tokens). */
+export function isDailyQuota429(body: string): boolean {
+  return /per day|\((RPD|TPD)\)/i.test(body);
+}
+
+/** Échéance du blocage (ms epoch) d'après `retry-after`, défaut 15 min. */
+function blockDeadline(res: Response): number {
+  const s = parseFloat(res.headers.get("retry-after") ?? "");
+  return Date.now() + (Number.isNaN(s) ? 15 * 60 : s) * 1000;
+}
+
+/** Pour les tests uniquement : lève tous les blocages. */
+export function _resetQuotaBreaker(): void {
+  blockedUntil.clear();
+}
 
 // Cause d'échec attachée aux erreurs levées par groqJSON (concurrency-safe :
 // portée par l'erreur elle-même, pas par les compteurs globaux partagés).
@@ -62,6 +92,8 @@ export function resetAiStats(): void {
   aiStats.rate429 = 0;
   aiStats.httpErr = 0;
   aiStats.parseErr = 0;
+  aiStats.quotaSkipped = 0;
+  aiStats.dailyQuotaHit = null;
 }
 
 interface GroqOpts {
@@ -119,6 +151,11 @@ export async function groqJSON<T>({
   if (model.includes("gpt-oss")) body.reasoning_effort = reasoningEffort;
 
   aiStats.calls++;
+  const until = blockedUntil.get(model);
+  if (until && Date.now() < until) {
+    aiStats.quotaSkipped++;
+    throw groqError("rate429", `Groq : quota journalier épuisé pour ${model} (coupe-circuit)`);
+  }
   const MAX_RETRY = 4;
   for (let attempt = 0; ; attempt++) {
     const ctrl = new AbortController();
@@ -132,6 +169,20 @@ export async function groqJSON<T>({
       });
       if (res.status === 429) {
         aiStats.rate429++; // chaque 429 compté (retries inclus)
+        const detail = await res.text().catch(() => "");
+        if (isDailyQuota429(detail)) {
+          // Plafond JOURNALIER : inutile de réessayer → coupe-circuit.
+          blockedUntil.set(model, blockDeadline(res));
+          if (!aiStats.dailyQuotaHit) {
+            console.warn(
+              `[groq] QUOTA JOURNALIER atteint — model=${model}, appels suspendus jusqu'à ` +
+                `${new Date(blockedUntil.get(model)!).toISOString()} : ` +
+                detail.slice(0, 160).replace(/\s+/g, " ").trim(),
+            );
+          }
+          aiStats.dailyQuotaHit = model;
+          throw groqError("rate429", `Groq : quota journalier atteint pour ${model}`);
+        }
         if (attempt < MAX_RETRY) {
           await sleep(retryDelayMs(res, attempt));
           continue;

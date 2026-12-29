@@ -142,7 +142,12 @@ export default async function Landing() {
   if (sb) {
     const [{ count: ac }, { count: sc }] = await Promise.all([
       sb.from("articles").select("id", { count: "exact", head: true }),
-      sb.from("sources").select("id", { count: "exact", head: true }).eq("active", true),
+      // Sources curatées actives (v2 : `status`, owner NULL) — plus de colonne `active`.
+      sb
+        .from("sources")
+        .select("id", { count: "exact", head: true })
+        .is("owner_workspace_id", null)
+        .eq("status", "active"),
     ]);
     articleCount = ac ?? 0;
     sourcesActives = sc ?? 0;

@@ -142,15 +142,25 @@ ingestion email · changelog "nouveautés" dans le menu · backups
 
 ## Backlog / idées produit (pas J0)
 
-- **[EN TÊTE — dette structurelle] `source_id` FK sur `articles` (schema-v2).**
-  Le masquage des sources archivées (`/api/feed`, backlog#8, fait le 2026-07-15)
-  croise prefs↔articles **par NOM texte** faute de `source_id` sur `articles` :
-  fragile (collision de noms, renommage d'une source = orphelins). schema-v2
-  (ADR-0003/0004) introduit un registre de sources unifié + `source_id` FK sur
-  `articles` qui **remplace ce matching-par-nom** proprement. Chantier de
-  MIGRATION structurant, **supervisé, à faire à froid** (pas ce soir). Une fois
-  posé : réécrire le filtre du feed sur `source_id` et retirer la résolution
-  id→nom + `pgInList`.
+- **[EN TÊTE — PRÉREQUIS, pas nice-to-have] `source_id` FK sur `articles`
+  (schema-v2). L'archivage des sources NE MARCHE PAS sans lui.**
+  Le masquage des sources archivées (`/api/feed`, backlog#8, livré le
+  2026-07-15) croise prefs↔articles **par NOM texte** faute de `source_id` sur
+  `articles`. **Test manuel 2026-07-15 : ÉCHEC — le masquage n'exclut rien.**
+  Cause confirmée : `articles.source` stocke des noms **incohérents** avec
+  `sources.name` — hostnames bruts (`reporterre.net`), titres de flux à
+  rallonge (`"Le Monde.fr - Actualités et Infos…"`), variantes (`Numerama`).
+  La résolution id→nom produit un nom qui **ne matche aucun article** → filtre
+  `.not("source","in",…)` inopérant. Séquelle de `cleanFeedName` (T8) : le nom
+  affiché d'une source et le nom stocké sur ses articles ont divergé.
+  → Le fix #8 par nom est **inopérant tant que les noms de sources ne sont pas
+  normalisés**. Ce n'est pas un bug du filtre : c'est l'absence de clé stable
+  article→source. schema-v2 (ADR-0003/0004) = registre de sources unifié +
+  `source_id` FK sur `articles` : **la vraie condition** pour que l'archivage
+  (et le filtre par source) fonctionnent. Chantier de MIGRATION structurant,
+  **supervisé, à froid**. Une fois posé : réécrire le filtre du feed sur
+  `source_id`, retirer la résolution id→nom + `pgInList`. Diagnostic complet
+  à froid (prévu 2026-07-16).
 
 - **Filtre du feed par source (globale ou perso).** Le feed ne filtre
   aujourd'hui que par catégorie. Pouvoir isoler ce que rapporte une source

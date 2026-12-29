@@ -36,8 +36,11 @@ inventaire UI : @docs/fonction.md (⚠️ ✅ = "le code existe", pas "ça march
    ne jamais y revenir (ADR-0002).
 4. **Clé LLM centralisée** : jamais de BYOK utilisateur (ADR-0002).
 5. **Dédoublonnage par `url_canonical`** (strip utm_*, fbclid, ref, fragment,
-   trailing slash, host en minuscules). L'upsert se fait `onConflict: url`,
-   jamais `onConflict: id` (bug d'écrasement documenté, cf. 01-plan.md T4).
+   trailing slash, host en minuscules). L'upsert se fait `onConflict: url`
+   (v1) / `onConflict: url_canonical` (schéma v2, migration 0012), jamais
+   `onConflict: id` (bug d'écrasement documenté, cf. 01-plan.md T4). Tout
+   lookup `.in("url_canonical", …)` passe par `findExistingByCanonical`
+   (lots bornés : un `.in()` sur ~80 URLs tombe en 414).
 6. **Pas de nouvelle dépendance** sans justification écrite dans la PR.
 7. **Secrets** : jamais en dur, jamais dans un commit. Toute nouvelle variable
    d'env est ajoutée à `.env.example` (valeur vide + commentaire) ET au check
@@ -45,7 +48,7 @@ inventaire UI : @docs/fonction.md (⚠️ ✅ = "le code existe", pas "ça march
 8. **UI honnête** : aucun chiffre, compteur, horodatage ou libellé qui ne
    reflète pas une donnée réelle. Un indicateur qui ne peut pas dire la vérité
    dit "—" ou disparaît.
-9. Sources `ph` et `newsapi` : `active=false`, ne pas réactiver
+9. Sources `ph` et `newsapi` : `active=false` (v1) / `status='paused'` (v2), ne pas réactiver
    (CGU non commerciales, ADR-0006). Ne pas supprimer les adapters.
 10. Réponses/commentaires de code en **français**.
 

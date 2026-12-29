@@ -5,6 +5,7 @@ import { Search, Menu, Loader2 } from "lucide-react";
 import type { Article } from "@/lib/types";
 import type { Notif } from "@/lib/notifications";
 import { timeAgo } from "@/lib/format";
+import { getSupabaseBrowser } from "@/lib/supabaseBrowser";
 import { ThemeToggle } from "./ThemeToggle";
 
 const SEEN_KEY = "radar:seen-notifs";
@@ -76,9 +77,15 @@ export function Topbar({
     setLoading(true);
     setNote(null);
     try {
+      // Bearer → la recherche est scopée au workspace (respecte les pauses),
+      // comme le feed. Sans session, elle retombe sur les curatées actives.
+      const token = (await getSupabaseBrowser()?.auth.getSession())?.data.session?.access_token;
       const res = await fetch("/api/search", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
         body: JSON.stringify({ query, mode: "semantic", category: "all" }),
       });
       const data = await res.json();
