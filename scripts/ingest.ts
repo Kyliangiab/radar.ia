@@ -12,35 +12,17 @@ import { config } from "dotenv";
 config({ path: ".env.local" }); // même fichier que l'app Next
 config(); // repli sur .env si présent (n'écrase pas)
 import { collectAll } from "../lib/sources";
-import { enrichOutcome } from "../lib/enrich";
+import { enrichOutcomesBatched, enrichBatchSize } from "../lib/enrich";
 import { embedDocument } from "../lib/embeddings";
 import { getSupabase } from "../lib/supabase";
 import { getAiStats, resetAiStats } from "../lib/ai";
 import { persistArticle, findExistingByCanonical, repairOrphans } from "../lib/ingestWrite";
 import type { Article, CategoryId } from "../lib/types";
 
-// Appels Groq en parallèle (réseau). Réglable en env (défaut 5) ; le tuning
-// effectif + l'instrumentation des 429 relèvent de T7 (ADR-0002).
-const ENRICH_CONCURRENCY = Number(process.env.ENRICH_CONCURRENCY) || 5;
-
 // Plafond du backlog de retry par run (ADR-0005 révisé). La Phase A ne retente
 // que les N plus anciens `pending` → le backlog se draine sur plusieurs runs au
 // lieu de saturer le rate limit Groq d'un seul coup.
 const MAX_RETRY_PER_RUN = Number(process.env.MAX_RETRY_PER_RUN) || 30;
-
-// map concurrent borné, sans dépendance.
-async function mapLimit<T, R>(items: T[], limit: number, fn: (x: T) => Promise<R>): Promise<R[]> {
-  const out: R[] = new Array(items.length);
-  let i = 0;
-  async function worker() {
-    while (i < items.length) {
-      const idx = i++;
-      out[idx] = await fn(items[idx]);
-    }
-  }
-  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
-  return out;
-}
 
 // Ligne DB `articles` (v2) → forme Article (pour ré-enrichir les `pending`).
 // Le nom/uuid de source vient de la jointure article_sources (plus de colonne
@@ -83,6 +65,7 @@ function checkEnv(): void {
   const withDefault: Array<[string, string]> = [
     ["GROQ_MODEL_ENRICH", "openai/gpt-oss-20b"],
     ["GROQ_MODEL_SMART", "openai/gpt-oss-120b"],
+    ["ENRICH_BATCH_SIZE", "8"],
   ];
   for (const [k, def] of withDefault) {
     if (!process.env[k]?.trim()) console.warn(`⚠ ${k} vide → défaut code « ${def} ».`);
@@ -192,9 +175,7 @@ async function main() {
       ` (backlog total ${backlog ?? pendingWork.length}, cap ${MAX_RETRY_PER_RUN}/run)`,
   );
   if (pendingWork.length) {
-    const outcomes = await mapLimit(pendingWork, ENRICH_CONCURRENCY, ({ a, prior }) =>
-      enrichOutcome(a, prior),
-    );
+    const outcomes = await enrichOutcomesBatched(pendingWork);
     for (let k = 0; k < pendingWork.length; k++) {
       const { a } = pendingWork[k];
       const { e, ok, attempts, status } = outcomes[k];
@@ -241,15 +222,15 @@ async function main() {
   console.log(`Nouveaux à traiter : ${fresh.length}\n`);
 
   // 1) Enrich concurrent (réseau) — phase longue (bridée par le tokens/min Groq).
-  console.log(`Enrichissement IA (classe + résume) de ${fresh.length} articles…`);
-  let enriched = 0;
-  const outcomes = await mapLimit(fresh, ENRICH_CONCURRENCY, async (a) => {
-    const o = await enrichOutcome(a, 0); // nouveaux → 0 tentative préalable
-    if (++enriched % 20 === 0 || enriched === fresh.length) {
-      console.log(`  … enrichis ${enriched}/${fresh.length}`);
-    }
-    return o;
-  });
+  const size = enrichBatchSize();
+  console.log(
+    `Enrichissement IA de ${fresh.length} articles par lots de ${size} ` +
+      `(${Math.ceil(fresh.length / size)} requête(s) Groq)…`,
+  );
+  const outcomes = await enrichOutcomesBatched(
+    fresh.map((a) => ({ a, prior: 0 })), // nouveaux → 0 tentative préalable
+    (done, total) => console.log(`  … enrichis ${done}/${total}`),
+  );
 
   // 2) Stockage v2 SÉQUENTIEL via le writer partagé : upsert (dédup
   //    url_canonical) → lien article_sources → story 1-membre → embedding si

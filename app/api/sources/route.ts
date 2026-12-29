@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { getSupabase } from "@/lib/supabase";
 import { collectUserFeed } from "@/lib/sources";
-import { enrichOutcome } from "@/lib/enrich";
+import { enrichOutcomesBatched } from "@/lib/enrich";
 import { embedDocumentHosted } from "@/lib/embeddings";
 import { persistArticle, findExistingByCanonical } from "@/lib/ingestWrite";
 import { requireUser } from "@/lib/apiGuard";
@@ -177,8 +177,11 @@ export async function POST(request: Request) {
 
   // Seuls les NOUVEAUX sont enrichis, dans la limite du cap (coût + timeouts).
   const candidates = unique.filter((a) => !known.has(a.url)).slice(0, MAX_USER_FEED_ARTICLES);
-  for (const a of candidates) {
-    const { e, ok, attempts, status } = await enrichOutcome(a, 0);
+  // Enrichissement PAR LOTS (≤ 2 requêtes Groq pour le cap de 10), puis écriture.
+  const outcomes = await enrichOutcomesBatched(candidates.map((a) => ({ a, prior: 0 })));
+  for (let k = 0; k < candidates.length; k++) {
+    const a = candidates[k];
+    const { e, ok, attempts, status } = outcomes[k];
     const { articleId } = await persistArticle(supabase, a, e, status, attempts, sourceId!, embedDocumentHosted);
     if (!articleId) continue; // une ligne en échec ne casse pas tout l'ajout
     if (ok) okCount++;

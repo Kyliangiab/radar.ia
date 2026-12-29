@@ -69,6 +69,15 @@
   4 × 30 s par article), appels suivants refusés sans réseau, `pending` sans
   tentative consommée ; récap de run explicite. 4 tests (message Groq réel).
   39 tests ✓.
+- **Enrichissement PAR LOTS** (réponse au plafond 100 req/jour) : 1 requête
+  Groq = `ENRICH_BATCH_SIZE` articles (défaut 8, ≈ 6 000 tokens, sous les
+  8 000 TPM), lots en série. Réponse `{items:[{i,…}]}` alignée par `i` : un
+  article oublié/vide échoue SEUL (`parse`, +1 tentative), un échec de requête
+  vaut pour le lot (429 → sans tentative). `ENRICH_CONCURRENCY` supprimée
+  (remplacée par `ENRICH_BATCH_SIZE`, .env.example + check de démarrage).
+  `ENRICH_MAX_TOKENS` = budget PAR article (défaut 350) + 800 de raisonnement.
+  Validé en réel : lot de 8 → 8/8 complets en 1,3 s (1 requête) ; ingest
+  6/6 ok pour 2 requêtes. Capacité ≈ 800 articles/jour (vs ~100). 46 tests ✓.
 - Docs manquantes : `docs/DB.md`, `docs/CONTEXT.md`, `docs/fonction.md` cités
   par CLAUDE.md n'existent pas (jamais versionnés).
 - **Prochaine étape (initiale)** : `supabase db reset` local (binaire dans
