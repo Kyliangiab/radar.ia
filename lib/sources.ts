@@ -165,15 +165,21 @@ function rssParser() {
   return _rssParser;
 }
 
-/** Parse un flux RSS/Atom → Article[] (fenêtre 7 jours, heat = fraîcheur). */
+/** Parse un flux RSS/Atom → Article[] (fenêtre 7 jours, heat = fraîcheur).
+ *  Tolérant : une source down renvoie [] (ne casse pas l'appelant). */
 export async function fetchRSS(feed: FeedSource): Promise<Article[]> {
-  if (!feed.url) return [];
-  let parsed;
   try {
-    parsed = await rssParser().parseURL(feed.url);
+    return await fetchRSSStrict(feed);
   } catch {
     return []; // une source down ne casse pas l'ingestion
   }
+}
+
+/** Comme fetchRSS mais LÈVE si le flux est injoignable/illisible : l'ingestion
+ *  distingue ainsi « flux en erreur » de « flux vide » (santé des sources). */
+export async function fetchRSSStrict(feed: FeedSource): Promise<Article[]> {
+  if (!feed.url) return [];
+  const parsed = await rssParser().parseURL(feed.url);
 
   const out: Article[] = [];
   for (const item of parsed.items ?? []) {
@@ -374,14 +380,36 @@ export async function fetchNewsAPI(): Promise<Article[]> {
 //  entre toutes les sources (corrige le heat relatif-au-batch d'avant).
 // ─────────────────────────────────────────────────────────────
 
+// Registre v2 : id uuid, `kind` (ex-`type`), `sector_id` (ex-`category`).
 type SourceRow = {
   id: string;
   name: string;
-  type: string;
+  kind: string;
   url: string | null;
-  category: CategoryId;
-  active: boolean;
+  sector_id: CategoryId;
+  error_count: number;
 };
+
+/** Résultat de collecte d'UNE source, persisté par l'ingest dans `sources`
+ *  (last_fetch_at / last_fetch_count / last_error / error_count) → badge de
+ *  santé honnête dans SourcesView (règle 8). `count` = articles récents
+ *  renvoyés par la source, AVANT dédup/cap. */
+export type SourceHealth = {
+  id: string;
+  name: string;
+  count: number;
+  error: string | null;
+  errorCount: number; // valeur à écrire (0 si succès, +1 si erreur)
+};
+
+// Pertinence dérivée AU READ (le `heat` n'est plus stocké en v2). Signal =
+// upvotes/commentaires (HN/Dev.to) ; à défaut, fraîcheur. Self-contained par
+// ligne (pas de normalisation batch), honnête tant que source_count=1.
+export function computeHeat(points: number, comments: number, publishedAt: string): number {
+  const signal = (points || 0) + (comments || 0) * 1.5;
+  if (signal <= 0) return freshnessHeat(publishedAt);
+  return Math.round(Math.min(100, (Math.log10(signal + 1) / Math.log10(1500)) * 100));
+}
 
 // Catégories utilisées pour diversifier les recherches HN/Dev.to (Groq reclasse
 // ensuite). "all" = front_page / top.
@@ -407,10 +435,23 @@ function capPerSource(articles: Article[]): Article[] {
   return out;
 }
 
+// Sources CURATÉES actives (owner_workspace_id NULL). Les flux perso sont
+// ingérés à l'ajout via /api/sources (pas par le cron), comme en v1.
 async function getActiveSources(): Promise<SourceRow[]> {
   const sb = getSupabase();
   if (!sb) return [];
-  const { data } = await sb.from("sources").select("*").eq("active", true);
+  const { data, error } = await sb
+    .from("sources")
+    .select("id,name,kind,url,sector_id,error_count")
+    .is("owner_workspace_id", null)
+    .eq("status", "active");
+  if (error) {
+    // T7 : ne JAMAIS avaler une erreur DB. C'est ce masquage qui a caché 42703
+    // (mauvaise base) puis 42501 (grants) derrière un simple « 0 collecté ».
+    // On échoue fort et net (collectAll n'a pas de try/catch → exit 1 côté ingest).
+    console.error(`✗ getActiveSources : lecture 'sources' KO [${error.code}] ${error.message}`);
+    throw new Error(`Collecte impossible (table sources) : ${error.message}`);
+  }
   return (data ?? []) as SourceRow[];
 }
 
@@ -431,38 +472,68 @@ function applyGlobalHeat(articles: Article[]): Article[] {
 /**
  * Collecte d'ingestion : lit les sources actives en DB, interroge chacune une
  * fois (large), dédoublonne par URL, applique un heat global. Aucun tri/slice.
- * Chaque source échoue silencieusement (→ []) sans bloquer les autres.
+ * Une source en erreur ne bloque pas les autres, mais son erreur n'est plus
+ * avalée : elle remonte dans `health` (persistée par l'ingest).
  */
-export async function collectAll(): Promise<Article[]> {
+export async function collectAll(): Promise<{ articles: Article[]; health: SourceHealth[] }> {
   const sources = await getActiveSources();
 
-  const tasks: Promise<Article[]>[] = [];
-  for (const s of sources) {
-    switch (s.type) {
-      case "devto":
-        tasks.push(...COLLECT_CATS.map((c) => fetchDevto(c)));
-        break;
-      case "rss":
-        if (s.url)
-          tasks.push(
-            fetchRSS({
-              name: s.name,
-              url: s.url,
-              type: "rss",
-              defaultCategory: s.category as FeedSource["defaultCategory"],
-            }),
-          );
-        break;
-      case "producthunt":
-        tasks.push(fetchProductHunt());
-        break;
-      case "newsapi":
-        tasks.push(fetchNewsAPI());
-        break;
-    }
-  }
+  // Une passe PAR source : on tague chaque article avec l'uuid de sa source
+  // (écriture `article_sources` en aval) et on aligne le NOM d'affichage sur le
+  // registre (fin de la divergence articles.source ↔ sources.name qui cassait #8).
+  const health: SourceHealth[] = [];
+  const perSource = await Promise.all(
+    sources.map(async (s): Promise<Article[]> => {
+      let arts: Article[] = [];
+      let error: string | null = null;
+      try {
+        switch (s.kind) {
+          // NB : Dev.to/PH/NewsAPI restent tolérants (erreur → []) : pour eux,
+          // « 0 article » peut masquer une panne. Seul le RSS distingue les deux.
+          case "devto":
+            arts = (await Promise.all(COLLECT_CATS.map((c) => fetchDevto(c)))).flat();
+            break;
+          case "rss":
+            if (s.url)
+              arts = await fetchRSSStrict({
+                name: s.name,
+                url: s.url,
+                type: "rss",
+                defaultCategory: s.sector_id as FeedSource["defaultCategory"],
+              });
+            else error = "URL de flux manquante";
+            break;
+          case "producthunt":
+            arts = await fetchProductHunt();
+            break;
+          case "newsapi":
+            arts = await fetchNewsAPI();
+            break;
+          default:
+            error = `Aucun collecteur pour « ${s.kind} »`;
+        }
+      } catch (e) {
+        error = ((e as Error)?.message || "Erreur de collecte").slice(0, 300);
+        arts = [];
+      }
+      health.push({
+        id: s.id,
+        name: s.name,
+        count: arts.length,
+        error,
+        errorCount: error ? (s.error_count ?? 0) + 1 : 0,
+      });
+      for (const a of arts) {
+        a.sourceId = s.id;
+        a.source = s.name;
+        // Secteur par défaut de la source (Groq peut reclasser à l'enrichissement).
+        if (s.kind !== "devto") a.category = s.sector_id;
+      }
+      return arts;
+    }),
+  );
 
-  const all = (await Promise.all(tasks)).flat();
+  const all = perSource.flat();
 
   // dédoublonnage par URL canonique (règle #5) ; l'article porte la forme canonique
   // → détection `fresh` et upsert `onConflict:"url"` cohérents en aval (T4).
@@ -475,5 +546,5 @@ export async function collectAll(): Promise<Article[]> {
     return true;
   });
 
-  return capPerSource(applyGlobalHeat(unique));
+  return { articles: capPerSource(applyGlobalHeat(unique)), health };
 }

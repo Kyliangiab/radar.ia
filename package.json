@@ -11,8 +11,7 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
-    "ingest": "UV_THREADPOOL_SIZE=16 tsx scripts/ingest.ts",
-    "backfill:orig": "tsx scripts/backfill-summary-orig.ts"
+    "ingest": "UV_THREADPOOL_SIZE=16 tsx scripts/ingest.ts"
   },
   "dependencies": {
     "@huggingface/transformers": "^4.2.0",

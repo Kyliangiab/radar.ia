@@ -3,6 +3,56 @@
 > Mis à jour par Claude Code en fin de chaque session.
 > Format : date · fait / en cours / bloqué / prochaine étape.
 
+## 2026-12-29 — J1 schema-v2 : audit 0012 ↔ code + 5 correctifs (non commité)
+- **État trouvé** : branche `feat/schema-v2`, 0 commit, tout en working tree.
+  Code entièrement basculé v2 (plus aucune réf. aux tables v1, `onConflict`
+  tous adossés à une contrainte). 0012 jamais appliquée (ni local ni prod, à
+  confirmer par Kylian).
+- **Corrigé** :
+  1. `/api/sources` POST ne ré-enrichit plus les articles déjà au corpus (un
+     échec Groq ramenait un article `ok` à `pending` + summary null). Ils sont
+     seulement LIÉS à la nouvelle source (`article_sources`) ; réponse +`linked`.
+  2. Provisionnement workspace → RPC SQL atomique `ensure_personal_workspace`
+     (0012) ; fin du workspace orphelin / compte bloqué et de la course du 1er login.
+  3. `/api/feed` : plus de repli live quand une base existe (servait du brut non
+     enrichi après un reset) ; erreurs loguées + 500 explicite.
+  4. 0012 : `revoke` des default privileges Supabase (anon/authenticated
+     avaient `all` sur toutes les tables) + execute des RPC réservé à service_role.
+  5. Policies `story_reads`/`saved`/`quiz_attempts` : `with check` exige le
+     membership du `workspace_id` écrit. Bonus : `match_articles` filtre `enrich_status='ok'`.
+- Vérif : tsc ✓ · vitest 26/26 (3 nouveaux tests feed : pas de live, 500, RPC).
+- **Non vérifié** : la migration n'a PAS été exécutée (SQL relu, pas joué).
+- **Puis (même session)** : `db reset` local ✓ (12 migrations, grants/RLS/RPC
+  vérifiés en SQL). Ingest #1 : 80 → 57 ok / 23 pending (239×429 Groq).
+  Ingest #2 : retry 23/23 ok, MAIS « 80 nouveaux » → **bug pré-existant v1** :
+  le lookup `.in("url_canonical", 80 URLs)` ≈ 11 000 car. → **414 URI too
+  long**, erreur ignorée → tout le corpus passait pour neuf (ré-enrichissement
+  + risque d'écraser des `ok`). Run stoppé avant écriture (base intacte).
+  Fix : `findExistingByCanonical` (lots ≤ 4000 car., lève sur erreur), utilisé
+  par l'ingest ET `/api/sources`. Ingest #3 : 1 seul nouveau ✓. 29 tests ✓.
+- Test navigateur (Kylian) : pause OK (Dev.to/TechCrunch → 0 art.). Constats :
+  `lemonde.fr` refusé (pas d'auto-découverte RSS, = J1) ; Data & IA = 0 (Groq
+  classe tous les articles IA en `tech`) ; badge « LENT » sur VentureBeat =
+  faux (le flux renvoie 0 article, ce n'est pas de la lenteur — règle 8).
+- **Badge santé des sources** (règle 8) : « Lent » (déduit du feed chargé) →
+  santé de la DERNIÈRE COLLECTE RÉELLE. `collectAll` renvoie `health` par
+  source (RSS via `fetchRSSStrict`, qui lève) ; l'ingest écrit `last_fetch_at /
+  last_fetch_count (nouvelle colonne 0012) / last_error / error_count` ; ajout
+  de flux perso idem. `lib/sourceHealth.ts` (pur, testé) : En pause / Erreur /
+  Vide / OK / — + détail au survol. Constat : **VentureBeat = 429 côté site**
+  (bloque notre collecteur), pas « lent ». Colonne ajoutée à la main en local
+  (`alter table … add column`) pour garder le corpus.
+- **Prompt de classification** : domaines DÉFINIS + règle de départage (IA au
+  cœur → data ; opération financière → biz) + rubrique de la source en indice.
+  **NON VALIDÉ** : quota Groq saturé (429 en rafale), test sur échantillon
+  abandonné. Les 81 articles existants gardent leur ancien secteur.
+- 35 tests ✓ · tsc ✓.
+- **Prochaine étape (initiale)** : `supabase db reset` local (binaire dans
+  `~/.local/share/supabase/`) → ingest → test navigateur (1er login, favoris,
+  pause, ajout flux perso qui recoupe une curatée) ; puis mineurs de l'audit
+  (erreurs non vérifiées dans `persistArticle`, URL de flux perso non
+  canonisée) ; MAJ CLAUDE.md/DB.md (phase J1, `url_canonical`, `status`).
+
 ## 2026-07-15 — T6 validé (run cron vert)
 - Run GitHub Actions #2 (workflow_dispatch, Node 22) = **Success** en 6m23s.
   Ingest : 80 collectés, 2 nouveaux, `ok=2 · pending=0 · failed=0 · 429=0`.
@@ -13,16 +63,23 @@
   tournent sur Node 24 forcé (déprécation Node 20 côté actions) — cosmétique.
 - **J0 : reste uniquement T11 (vitest + CI).**
 
-## 2026-07-15 — Feed masque les sources archivées (backlog#8)
-- **Bug de cohérence corrigé** : archiver une source (`user_source_prefs.
-  removed=true`) la retirait de SourcesView mais ses articles restaient au feed.
-  `/api/feed` ne lisait jamais les prefs.
-- **Fix côté requête (per-user, corpus intact)** dans `app/api/feed/route.ts` :
-  si session Bearer, on lit les `removed=true` de l'user, on résout `source_id`
-  → NOM (globales via `sources`, perso via `user_sources` — `articles` n'a pas
-  de `source_id`, le seul lien est le nom texte), puis `.not("source","in", …)`
-  PostgREST (noms globaux sur la requête globale, perso sur la perso). Helper
-  `pgInList` (guillemets doubles, `"`→`""`). Aucune ligne `articles` touchée.
+## 2026-07-15 — Feed / sources archivées (backlog#8) : livré mais INOPÉRANT
+- ⚠️ **Test manuel : ÉCHEC.** 13 sources archivées, 0 surveillée, mais le feed
+  reste plein (Numerama, Le Monde, Reporterre…). Le masquage n'exclut rien.
+  **Cause confirmée** (la fragilité annoncée) : `articles.source` stocke des
+  noms incohérents avec `sources.name` (hostnames bruts `reporterre.net`,
+  titres à rallonge, variantes) → la résolution id→nom produit un nom qui ne
+  matche aucun article. Séquelle de `cleanFeedName` (T8).
+- **Verdict** : le fix par nom est structurellement inopérant sans clé stable
+  article→source. Remonté **en tête du backlog J1 comme PRÉREQUIS** : schema-v2
+  (`source_id` FK sur `articles`) est la condition, pas un nice-to-have.
+  Diagnostic complet à froid prévu 2026-07-16. **Code laissé en place** (inerte,
+  no-op quand aucun nom ne matche ; à réécrire sur `source_id` en J1).
+- **Ce qui EST réparé** (utile pour la suite J1) : `/api/feed` lit désormais les
+  prefs `removed=true` de la session et applique `.not("source","in", …)`
+  PostgREST par NOM résolu (globales via `sources`, perso via `user_sources`),
+  helper `pgInList`, sans toucher le corpus. Le mécanisme est bon ; **seule la
+  clé de jointure (nom) est cassée.** À réaiguiller sur `source_id` en J1.
 - **Portée** : `removed` seul (`paused` reste visible). Pas de migration.
 - **Réserve** : matching-par-nom = fragile, remplacé proprement par le
   `source_id` FK de schema-v2 (J1). Patch J0 assumé, réversible.

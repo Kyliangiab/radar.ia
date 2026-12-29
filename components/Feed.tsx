@@ -34,8 +34,8 @@ export function Feed({
           <CompactRow
             key={a.id}
             a={a}
-            saved={savedSet.has(a.id)}
-            read={read.has(a.id)}
+            saved={savedSet.has(a.storyId ?? a.id)}
+            read={read.has(a.storyId ?? a.id)}
             onOpen={() => onOpen(a.id)}
             onSave={() => onSave(a.id)}
           />
@@ -50,8 +50,8 @@ export function Feed({
         <ConfortCard
           key={a.id}
           a={a}
-          saved={savedSet.has(a.id)}
-          read={read.has(a.id)}
+          saved={savedSet.has(a.storyId ?? a.id)}
+          read={read.has(a.storyId ?? a.id)}
           onOpen={() => onOpen(a.id)}
           onSave={() => onSave(a.id)}
         />

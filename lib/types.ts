@@ -16,12 +16,15 @@ export interface Article {
   id: string;
   title: string;
   url: string;
-  source: SourceId;
+  source: SourceId; // nom d'affichage — en v2 dérivé de la jointure article_sources
+  sourceId?: string; // uuid de la source d'origine (collecte → écriture article_sources, v2)
   author?: string;
   points: number;
   comments: number;
   publishedAt: string; // ISO
-  category: CategoryId;
+  category: CategoryId; // = sector_id en v2 (mêmes valeurs en foundation-first)
+  sourceCount?: number; // nb de sources indépendantes couvrant la story (v2, signal de pertinence)
+  storyId?: string; // story de rattachement (v2) — clé de l'engagement (enregistrés / lu)
   tags: string[];
   commentsUrl?: string;
   snippet?: string;

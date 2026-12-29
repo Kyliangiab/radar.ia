@@ -16,6 +16,7 @@ import { enrichOutcome } from "../lib/enrich";
 import { embedDocument } from "../lib/embeddings";
 import { getSupabase } from "../lib/supabase";
 import { getAiStats, resetAiStats } from "../lib/ai";
+import { persistArticle, findExistingByCanonical } from "../lib/ingestWrite";
 import type { Article, CategoryId } from "../lib/types";
 
 // Appels Groq en parallèle (réseau). Réglable en env (défaut 5) ; le tuning
@@ -41,22 +42,26 @@ async function mapLimit<T, R>(items: T[], limit: number, fn: (x: T) => Promise<R
   return out;
 }
 
-// Ligne DB `articles` → forme Article (pour ré-enrichir les `pending`).
+// Ligne DB `articles` (v2) → forme Article (pour ré-enrichir les `pending`).
+// Le nom/uuid de source vient de la jointure article_sources (plus de colonne
+// `articles.source`) ; sert au prompt d'enrichissement.
 function rowToArticle(r: any): Article {
+  const src = r.article_sources?.[0];
   return {
     id: r.id,
     title: r.title,
     url: r.url,
-    source: r.source,
+    source: src?.sources?.name ?? "",
+    sourceId: src?.source_id,
     author: r.author ?? undefined,
     points: r.points ?? 0,
     comments: r.comments ?? 0,
     publishedAt: r.published_at,
-    category: (r.category ?? "tech") as CategoryId,
+    category: (r.sector_id ?? "tech") as CategoryId,
     tags: r.tags ?? [],
     snippet: r.snippet ?? undefined,
     image: r.image ?? undefined,
-    heat: r.heat ?? 0,
+    heat: 0,
   };
 }
 
@@ -96,7 +101,30 @@ async function main() {
   resetAiStats(); // compteurs Groq de ce run (429 / http_err / parse_err)
 
   console.log("→ Collecte des sources actives…");
-  const articles = await collectAll();
+  const { articles, health } = await collectAll();
+
+  // Santé des sources (règle 8 — UI honnête) : on persiste le résultat RÉEL de
+  // la collecte, lu par SourcesView (badge OK / Vide / Erreur / —).
+  const fetchedAt = new Date().toISOString();
+  for (const h of health) {
+    const { error } = await supabase
+      .from("sources")
+      .update({
+        last_fetch_at: fetchedAt,
+        last_fetch_count: h.count,
+        last_error: h.error,
+        error_count: h.errorCount,
+      })
+      .eq("id", h.id);
+    if (error) console.warn(`⚠ santé source « ${h.name} » non enregistrée : ${error.message}`);
+  }
+  const broken = health.filter((h) => h.error || h.count === 0);
+  if (broken.length) {
+    console.log(
+      "Sources sans article : " +
+        broken.map((h) => `${h.name} (${h.error ? `erreur : ${h.error}` : "vide"})`).join(" · "),
+    );
+  }
 
   // Compte par source (visibilité)
   const bySource = articles.reduce<Record<string, number>>((acc, a) => {
@@ -133,7 +161,7 @@ async function main() {
   // par les runs précédents (attempts < 3). On ne bump PAS `fetched_at` ici.
   const { data: pendingRows } = await supabase
     .from("articles")
-    .select("*")
+    .select("*, article_sources(source_id, sources(name))")
     .eq("enrich_status", "pending")
     .lt("enrich_attempts", 3)
     .order("created_at", { ascending: true }) // les plus anciens d'abord
@@ -164,17 +192,14 @@ async function main() {
         // Update PARTIEL : on ne touche ni les métadonnées brutes ni fetched_at.
         const patch: Record<string, unknown> = ok
           ? {
-              id: a.id,
-              category: e.category,
+              sector_id: e.category,
               summary: e.summary,
-              summary_orig: null,
               key_points: e.keyPoints,
-              key_points_orig: null,
               pullquote: e.pullquote,
-              pullquote_orig: null,
               why_it_matters: e.whyItMatters,
               enrich_status: status,
               enrich_attempts: attempts,
+              enriched_at: new Date().toISOString(),
             }
           : { enrich_status: status, enrich_attempts: attempts };
         // Lignes déjà existantes → UPDATE ciblé par id (jamais onConflict:"id", T4).
@@ -192,9 +217,15 @@ async function main() {
 
   // ── PHASE B — nouveaux articles ──
   // On n'enrichit/embed que les nouveaux (économie tokens + temps).
-  const urls = articles.map((a) => a.url);
-  const { data: existingRows } = await supabase.from("articles").select("url").in("url", urls);
-  const existing = new Set((existingRows ?? []).map((r: { url: string }) => r.url));
+  // a.url est déjà canonique (collectAll) → dédup/existence sur url_canonical (T4).
+  // Lookup PAR LOTS et qui lève : un seul `.in()` sur ~80 URLs dépassait la
+  // longueur d'URL max (414) et, l'erreur étant ignorée, tout passait pour neuf.
+  const existingRows = await findExistingByCanonical<{ url_canonical: string }>(
+    supabase,
+    articles.map((a) => a.url),
+    "url_canonical",
+  );
+  const existing = new Set(existingRows.map((r) => r.url_canonical));
   const fresh = articles.filter((a) => !existing.has(a.url));
   console.log(`Nouveaux à traiter : ${fresh.length}\n`);
 
@@ -209,52 +240,27 @@ async function main() {
     return o;
   });
 
-  // 2) Embedding + stockage SÉQUENTIEL. On stocke TOUJOURS la ligne (même
-  //    `pending`) pour garder les métadonnées brutes (ADR-0005) — mais on
-  //    n'embed que les `ok` (rien à servir tant que non enrichi).
-  console.log(`Embedding local + stockage…`);
+  // 2) Stockage v2 SÉQUENTIEL via le writer partagé : upsert (dédup
+  //    url_canonical) → lien article_sources → story 1-membre → embedding si
+  //    `ok`. On stocke TOUJOURS la ligne (même `pending`) pour garder les
+  //    métadonnées brutes (ADR-0005).
+  console.log(`Stockage v2 (article_sources + story) + embedding local…`);
   let stored = 0;
   for (let k = 0; k < fresh.length; k++) {
     const a = fresh[k];
     const { e, ok, attempts, status } = outcomes[k];
-    try {
-      const row = {
-        id: a.id,
-        source: a.source,
-        title: a.title,
-        url: a.url,
-        author: a.author ?? null,
-        points: a.points,
-        comments: a.comments,
-        published_at: a.publishedAt,
-        category: e.category,
-        tags: a.tags,
-        snippet: a.snippet ?? null,
-        image: a.image ?? null,
-        heat: a.heat,
-        summary: e.summary,
-        summary_orig: e.summaryOrig,
-        key_points: e.keyPoints,
-        key_points_orig: e.keyPointsOrig,
-        pullquote: e.pullquote,
-        pullquote_orig: e.pullquoteOrig,
-        why_it_matters: e.whyItMatters,
-        enrich_status: status,
-        enrich_attempts: attempts,
-        fetched_at: new Date().toISOString(),
-      };
-      // Dédup/upsert sur l'URL canonique (T4) — jamais onConflict:"id".
-      // ⚠️ La ligne `articles` DOIT être écrite AVANT l'embedding :
-      // `article_embeddings.article_id` a une FK → articles(id) (migration 0003).
-      const { error: aErr } = await supabase.from("articles").upsert(row, { onConflict: "url" });
-      if (aErr) throw aErr;
-      if (ok) await embedAndStore(a);
-      if (ok) okCount++;
-      else if (status === "failed") failedCount++;
-      else pendingCount++;
-      stored++;
-    } catch {
-      storeErr++;
+    if (!a.sourceId) {
+      storeErr++; // sans source d'origine, pas de lien article_sources possible
+    } else {
+      const { articleId } = await persistArticle(supabase, a, e, status, attempts, a.sourceId, embedDocument);
+      if (!articleId) {
+        storeErr++;
+      } else {
+        if (ok) okCount++;
+        else if (status === "failed") failedCount++;
+        else pendingCount++;
+        stored++;
+      }
     }
     if (stored % 10 === 0 || stored + storeErr === fresh.length) {
       console.log(`  … stockés ${stored}/${fresh.length}${storeErr ? ` (${storeErr} erreurs DB)` : ""}`);
@@ -273,21 +279,21 @@ async function main() {
       `http_err=${ai.httpErr} · parse_err=${ai.parseErr}.`,
   );
 
-  // 3) Snapshot du VOLUME DU JOUR par domaine → daily_topic_volume.
+  // 3) Snapshot du VOLUME DU JOUR par SECTEUR → daily_volume (v2).
   //    Idempotent : recompte le volume collecté aujourd'hui à chaque passage
-  //    (upsert sur (day, topic)). Alimente les vraies variations des Tendances.
+  //    (upsert sur (day, sector_id)). Alimente les vraies variations des Tendances.
   const today = new Date().toISOString().slice(0, 10); // AAAA-MM-JJ (UTC)
-  const TOPICS = ["tech", "biz", "data", "ux", "autre"];
+  const SECTORS = ["tech", "biz", "data", "ux"];
   console.log(`\nSnapshot volume du ${today}…`);
-  for (const topic of TOPICS) {
+  for (const sector of SECTORS) {
     const { count } = await supabase
       .from("articles")
       .select("id", { count: "exact", head: true })
-      .eq("category", topic)
+      .eq("sector_id", sector)
       .gte("fetched_at", `${today}T00:00:00Z`);
     await supabase
-      .from("daily_topic_volume")
-      .upsert({ day: today, topic, count: count ?? 0 }, { onConflict: "day,topic" });
+      .from("daily_volume")
+      .upsert({ day: today, sector_id: sector, count: count ?? 0 }, { onConflict: "day,sector_id" });
   }
   console.log("Snapshot enregistré.");
 }

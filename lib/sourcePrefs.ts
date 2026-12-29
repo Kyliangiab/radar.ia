@@ -3,48 +3,57 @@
 import { getSupabaseBrowser } from "./supabaseBrowser";
 
 /**
- * Préférences PAR UTILISATEUR sur les sources (table user_source_prefs, RLS).
- * Permet de mettre en pause / retirer une source de SON fil sans toucher la
- * config partagée (`sources`). Persiste au rechargement.
+ * Client des sources d'un WORKSPACE (schema-v2). En v2 l'abonnement/pause vit
+ * dans `workspace_sources`, dont la RLS n'autorise AUCUNE lecture/écriture
+ * client directe → tout passe par les routes API service_role (`/api/sources`).
+ * (Remplace les ex-`user_source_prefs` par-user.)
  */
-export type SourcePref = {
-  source_id: string;
+export type WorkspaceSource = {
+  id: string;
+  name: string;
+  kind: string;
+  url: string | null;
+  sector: string;
+  own: boolean; // source perso de ce workspace (vs curatée)
   paused: boolean;
-  removed: boolean;
-  updated_at: string;
+  lastFetchAt: string | null; // dernière collecte réelle (null = jamais collectée)
+  lastFetchCount: number | null; // articles récents renvoyés à cette collecte
+  lastError: string | null; // erreur de la dernière collecte (null = succès)
 };
 
-export async function listSourcePrefs(): Promise<SourcePref[]> {
+async function authHeaders(json = false): Promise<Record<string, string>> {
   const sb = getSupabaseBrowser();
-  if (!sb) return [];
-  const { data } = await sb
-    .from("user_source_prefs")
-    .select("source_id,paused,removed,updated_at");
-  return (data ?? []) as SourcePref[];
+  const token = (await sb?.auth.getSession())?.data.session?.access_token;
+  return {
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    ...(json ? { "Content-Type": "application/json" } : {}),
+  };
 }
 
-/**
- * Purge définitive d'une source PERSO archivée depuis > 72 h : supprime la
- * ligne user_sources ET sa préférence. (Les sources globales ne sont pas dans
- * user_sources — rien à supprimer côté DB, la préférence "removed" suffit.)
- */
-export async function purgeArchivedSource(userId: string, sourceId: string): Promise<void> {
-  const sb = getSupabaseBrowser();
-  if (!sb) return;
-  await sb.from("user_sources").delete().eq("id", sourceId);
-  await sb.from("user_source_prefs").delete().eq("user_id", userId).eq("source_id", sourceId);
+export async function listWorkspaceSources(): Promise<WorkspaceSource[]> {
+  try {
+    const res = await fetch("/api/sources", { headers: await authHeaders() });
+    if (!res.ok) return [];
+    const d = await res.json();
+    return (d.sources ?? []) as WorkspaceSource[];
+  } catch {
+    return [];
+  }
 }
 
-/** Upsert partiel : ne touche que les colonnes fournies (paused OU removed). */
-export async function setSourcePref(
-  userId: string,
-  sourceId: string,
-  patch: { paused?: boolean; removed?: boolean },
-): Promise<void> {
-  const sb = getSupabaseBrowser();
-  if (!sb) return;
-  await sb.from("user_source_prefs").upsert(
-    { user_id: userId, source_id: sourceId, ...patch, updated_at: new Date().toISOString() },
-    { onConflict: "user_id,source_id" },
-  );
+/** Met en pause / réactive une source (pause = masque aussi ses articles du feed). */
+export async function pauseSource(id: string, paused: boolean): Promise<void> {
+  await fetch("/api/sources", {
+    method: "PATCH",
+    headers: await authHeaders(true),
+    body: JSON.stringify({ id, paused }),
+  });
+}
+
+/** Retire (désabonne) une source du workspace. Ré-abonnable. */
+export async function removeSource(id: string): Promise<void> {
+  await fetch(`/api/sources?id=${encodeURIComponent(id)}`, {
+    method: "DELETE",
+    headers: await authHeaders(),
+  });
 }

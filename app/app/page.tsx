@@ -45,6 +45,21 @@ export default function Home() {
     sessionRef.current = session;
   }, [session]);
 
+  // Workspace courant (renvoyé par le feed v2) + miroir des articles pour les
+  // callbacks stables. L'engagement (enregistrés / lu) est clé par STORY (v2) :
+  // on résout l'article → sa story. En foundation-first, storyId = 1:1 article.
+  const [workspaceId, setWorkspaceId] = useState<string | null>(null);
+  const engagementRef = useRef<{ articles: Article[]; results: Article[] | null; workspaceId: string | null }>({
+    articles: [],
+    results: null,
+    workspaceId: null,
+  });
+  const storyKeyOf = (id: string): string => {
+    const { articles, results } = engagementRef.current;
+    const a = articles.find((x) => x.id === id) ?? results?.find((x) => x.id === id);
+    return a?.storyId ?? id;
+  };
+
   const [flux, setFlux] = useState<FluxView>("fil");
   const [domain, setDomain] = useState<CategoryId>("all");
   const [density, setDensity] = useState<Density>("confort");
@@ -56,9 +71,11 @@ export default function Home() {
   const openArticleId = useCallback(
     (id: string) => {
       setOpenId(id);
-      setRead((prev) => (prev.has(id) ? prev : new Set(prev).add(id)));
+      const storyKey = storyKeyOf(id);
+      setRead((prev) => (prev.has(storyKey) ? prev : new Set(prev).add(storyKey)));
       const uid = sessionRef.current?.user.id;
-      if (uid) addRead(uid, id);
+      const ws = engagementRef.current.workspaceId;
+      if (uid && ws) addRead(uid, ws, storyKey);
     },
     [],
   );
@@ -91,6 +108,7 @@ export default function Home() {
       });
       const data = await res.json();
       setArticles(Array.isArray(data.articles) ? data.articles : []);
+      setWorkspaceId(data.workspaceId ?? null);
     } catch {
       setArticles([]);
     } finally {
@@ -100,6 +118,11 @@ export default function Home() {
   useEffect(() => {
     if (session) load(session.access_token);
   }, [session, load]);
+  // Miroir pour les callbacks stables (openArticleId/toggleSave) : résolution
+  // article→story + workspace courant sans re-créer les callbacks.
+  useEffect(() => {
+    engagementRef.current = { articles, results, workspaceId };
+  }, [articles, results, workspaceId]);
 
   // ── Auth Supabase (Google OAuth, session réelle) ──
   useEffect(() => {
@@ -161,15 +184,17 @@ export default function Home() {
     (id: string) => {
       const uid = session?.user.id;
       if (!uid) return;
+      const storyKey = storyKeyOf(id);
+      const ws = engagementRef.current.workspaceId;
       setSaved((prev) => {
         const next = new Set(prev);
-        if (next.has(id)) {
-          next.delete(id);
-          removeSaved(id);
+        if (next.has(storyKey)) {
+          next.delete(storyKey);
+          removeSaved(storyKey);
           toast("Article retiré", { icon: "✕", color: "#C8663A" });
         } else {
-          next.add(id);
-          addSaved(uid, id);
+          next.add(storyKey);
+          if (ws) addSaved(uid, ws, storyKey);
           toast("Article enregistré", { icon: "✓", color: "#4E8D6E" });
         }
         return next;
@@ -220,7 +245,7 @@ export default function Home() {
   // ── Fil dérivé (filtre domaine + enregistrés, tri récent/pertinence) ──
   const feedList = useMemo(() => {
     let arr = articles.filter((a) => domain === "all" || a.category === domain);
-    if (flux === "enregistres") arr = arr.filter((a) => saved.has(a.id));
+    if (flux === "enregistres") arr = arr.filter((a) => saved.has(a.storyId ?? a.id));
     // Pour toi = pertinence (heat) ; Récents / Enregistrés = par date (design 4a).
     const bySort = flux === "fil" ? "hot" : "recent";
     return [...arr].sort((a, b) =>
@@ -249,50 +274,46 @@ export default function Home() {
     [articles, briefing, stats, saved],
   );
 
-  // Compteur réel de sources surveillées (globales + flux perso) pour la sidebar.
-  // MÊME définition que SourcesView (`rows.length`) : (globales actives ∪ perso)
-  // MOINS celles réellement retirées (removed) parmi CES ids (T10 — on ne
-  // soustrait pas des prefs orphelines → plus de divergence entre les 2 vues).
+  // Compteur réel de sources surveillées (schema-v2) : les sources du workspace
+  // courant, via /api/sources (même source de vérité que SourcesView — plus de
+  // divergence, plus d'accès client direct aux tables sources/prefs).
   const [sourcesTotal, setSourcesTotal] = useState<number | undefined>(undefined);
   useEffect(() => {
     let alive = true;
+    const token = session?.access_token;
+    if (!token) {
+      setSourcesTotal(undefined);
+      return;
+    }
     (async () => {
-      let globalIds: string[] = [];
       try {
-        const d = await fetch("/api/sources").then((r) => r.json());
-        globalIds = (d.sources ?? []).map((s: { id: string }) => s.id);
-      } catch {}
-      let userIds: string[] = [];
-      const removedSet = new Set<string>();
-      const sb = getSupabaseBrowser();
-      if (sb) {
-        const { data: us } = await sb.from("user_sources").select("id");
-        userIds = (us ?? []).map((r: { id: string }) => r.id);
-        const { data: prefs } = await sb
-          .from("user_source_prefs")
-          .select("source_id")
-          .eq("removed", true);
-        for (const p of prefs ?? []) removedSet.add((p as { source_id: string }).source_id);
+        const d = await fetch("/api/sources", {
+          headers: { Authorization: `Bearer ${token}` },
+        }).then((r) => r.json());
+        if (alive) setSourcesTotal((d.sources ?? []).length);
+      } catch {
+        /* compteur indisponible → "—" (honnêteté T10) */
       }
-      const watched = [...globalIds, ...userIds].filter((id) => !removedSet.has(id)).length;
-      if (alive) setSourcesTotal(watched);
     })();
     return () => {
       alive = false;
     };
   }, [session]);
 
-  // "Aussi couvert par" : mêmes domaine, autres sources.
+  // "Aussi couvert par" = autres articles de la MÊME story (même événement,
+  // ADR-0003), PAS du même secteur. Clustering OFF (foundation-first) → stories
+  // 1-membre → liste vide → le panneau disparaît (règle #8 : pas de fausse
+  // couverture). Se rallumera tout seul quand le clustering arrivera (J1).
   const relatedArticles = useMemo(() => {
-    if (!openArticle) return [];
+    if (!openArticle?.storyId) return [];
     return articles
-      .filter((a) => a.category === openArticle.category && a.id !== openArticle.id)
+      .filter((a) => a.storyId === openArticle.storyId && a.id !== openArticle.id)
       .slice(0, 3);
   }, [openArticle, articles]);
 
   // Progression de lecture (ligne mono de l'en-tête).
   const readInFeed = useMemo(
-    () => feedList.filter((a) => read.has(a.id)).length,
+    () => feedList.filter((a) => read.has(a.storyId ?? a.id)).length,
     [feedList, read],
   );
   const [onboardingDismissed, setOnboardingDismissed] = useState(false);
@@ -488,7 +509,7 @@ export default function Home() {
 
     <ArticleDrawer
       article={openArticle}
-      saved={openArticle ? saved.has(openArticle.id) : false}
+      saved={openArticle ? saved.has(openArticle.storyId ?? openArticle.id) : false}
       related={relatedArticles}
       onClose={() => setOpenId(null)}
       onSave={() => openArticle && toggleSave(openArticle.id)}

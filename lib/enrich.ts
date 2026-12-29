@@ -7,14 +7,38 @@ import type { Article, CategoryId } from "./types";
 export type EnrichFail = GroqFailure | "none" | "config";
 
 const DOMAINS: CategoryId[] = ["tech", "biz", "data", "ux"];
+// Libellé envoyé au modèle pour l'indice de rubrique (mêmes termes que le prompt).
+const DOMAIN_LABEL: Record<string, string> = {
+  tech: "tech",
+  biz: "biz (Business)",
+  data: "data (Data & IA)",
+  ux: "ux (UX & Design)",
+};
 
 // Classe + résume + points + punchline, en FRANÇAIS uniquement.
 // La VO (summaryOrig/…) n'est plus générée à l'ingestion (régime de tokens,
 // ADR-0002) : elle est produite À LA DEMANDE via /api/translate. Tout le reste
 // est stocké à l'ingestion → le drawer n'appelle plus l'IA à l'ouverture.
+// Classification : les 4 codes étaient donnés SANS définition → le modèle
+// rangeait toute l'IA en "tech" (0 article "data" sur 80, constat 2026-12-29).
+// On définit chaque domaine + une règle de départage explicite. La rubrique de
+// la source est passée en INDICE (pas en vérité : un flux IA publie aussi du
+// business). Codes inchangés (= sector_id, mêmes 4 valeurs en foundation).
 const SYSTEM = `Tu enrichis un article de veille tech. Tu n'as que le titre et parfois une courte
 description : n'invente pas de faits précis, reste général si l'info manque.
-1) Classe-le dans UN domaine : "tech", "biz", "data" ou "ux".
+1) Classe-le dans UN domaine, selon son SUJET PRINCIPAL :
+   - "data" = Data & IA : intelligence artificielle, LLM, IA générative, modèles,
+     agents, machine learning, données, data engineering, analytics.
+   - "biz" = Business : levées de fonds, acquisitions, résultats financiers,
+     stratégie d'entreprise, marché, régulation économique, emploi, carrière.
+   - "ux" = UX & Design : design d'interface, UX/UI, ergonomie, accessibilité,
+     design system, recherche utilisateur.
+   - "tech" = le reste de la technologie : développement logiciel, langages,
+     infrastructure, cloud, cybersécurité, matériel, appareils, produits grand public.
+   Départage : si l'IA ou les données sont le cœur du sujet → "data", même si
+   l'acteur est une entreprise tech. Si le cœur est une opération financière ou
+   stratégique (levée, rachat, procès, chiffres) → "biz", même dans l'IA.
+   La rubrique de la source est un indice, pas une obligation.
 2) Produis une SYNTHÈSE (2-3 phrases, pas une citation ni une reprise du titre).
 3) Donne exactement 3 points clés courts, DISTINCTS du résumé.
 4) Donne une punchline "à ressortir en réunion", DIFFÉRENTE du résumé, sans guillemets.
@@ -99,7 +123,10 @@ export async function enrich(a: Article): Promise<Enrichment> {
     const snippet = (a.snippet || "").slice(0, ENRICH_INPUT_MAX_CHARS);
     const parsed = await groqJSON<Raw>({
       system: SYSTEM,
-      user: `Source : ${a.source}\nTitre : ${a.title}\nDescription : ${snippet || "(aucune)"}`,
+      user:
+        `Source : ${a.source}\n` +
+        `Rubrique de la source (indice) : ${DOMAIN_LABEL[fallbackCategory]}\n` +
+        `Titre : ${a.title}\nDescription : ${snippet || "(aucune)"}`,
       model: groqModelEnrich(),
       maxTokens: ENRICH_MAX_TOKENS,
     });
