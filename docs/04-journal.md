@@ -78,6 +78,16 @@
   `ENRICH_MAX_TOKENS` = budget PAR article (défaut 350) + 800 de raisonnement.
   Validé en réel : lot de 8 → 8/8 complets en 1,3 s (1 requête) ; ingest
   6/6 ok pour 2 requêtes. Capacité ≈ 800 articles/jour (vs ~100). 46 tests ✓.
+- PR #1 ouverte (`feat/schema-v2` → `main`), CI verte.
+- **2026-12-29 ~01:40 — 0012 APPLIQUÉE EN PROD** (`supabase db push --linked`,
+  sur ordre de Kylian). Sauvegarde préalable des données v1 :
+  `~/radar-backups/prod-v1-{data,schema}-20261229-013752.sql` (hors dépôt,
+  8 tables : articles, embeddings, saved, article_reads, user_sources,
+  user_source_prefs, sources, daily_topic_volume). Vérifié : 0012 remote ✓,
+  tables v2 vides, 11 sources seedées (ph/newsapi/hn paused), tables v1
+  supprimées, anon refusé sur articles et RPC (42501).
+- ⚠️ **ENTRE-DEUX** : `main` (code v1) tourne sur un schéma v2 → prod et cron
+  cassés tant que la PR #1 n'est pas mergée et déployée.
 - Docs manquantes : `docs/DB.md`, `docs/CONTEXT.md`, `docs/fonction.md` cités
   par CLAUDE.md n'existent pas (jamais versionnés).
 - **Prochaine étape (initiale)** : `supabase db reset` local (binaire dans
